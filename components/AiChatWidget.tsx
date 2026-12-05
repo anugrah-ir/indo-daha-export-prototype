@@ -44,6 +44,11 @@ const QUICK_ACTIONS = [
   "I need a quote for 1 x 40ft container to Jebel Ali, Dubai",
 ];
 
+const MIN_MESSAGE_LENGTH = 2;
+const MAX_MESSAGE_LENGTH = 1000;
+const CLIENT_COOLDOWN_SECONDS = 3;
+const MAX_PAYLOAD_HISTORY = 16;
+
 function generateMessageId(role: "user" | "assistant"): string {
   return `${role}-${Math.random().toString(36).slice(2, 9)}`;
 }
@@ -56,15 +61,22 @@ function getCurrentTimeFormatted(): string {
   });
 }
 
+function getCurrentTimestampMs(): number {
+  return Date.now();
+}
+
 export default function AiChatWidget() {
   const [isOpen, setIsOpen] = useState(false);
   const [messages, setMessages] = useState<ChatMessageItem[]>([INITIAL_MESSAGE]);
   const [inputValue, setInputValue] = useState("");
+  const [honeypot, setHoneypot] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+  const [cooldownSeconds, setCooldownSeconds] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const lastSentRef = useRef<{ normalized: string; at: number } | null>(null);
 
   const scrollToBottom = useCallback((smooth = true) => {
     messagesEndRef.current?.scrollIntoView({
@@ -83,10 +95,47 @@ export default function AiChatWidget() {
     scrollToBottom(true);
   }, [messages, isLoading, scrollToBottom]);
 
+  useEffect(() => {
+    if (cooldownSeconds <= 0) return;
+    const timer = setInterval(() => {
+      setCooldownSeconds((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [cooldownSeconds]);
+
   const handleSendMessage = async (textToSend?: string) => {
     const rawContent = (textToSend ?? inputValue).trim();
-    if (!rawContent || isLoading) return;
+    if (!rawContent || isLoading || cooldownSeconds > 0) return;
 
+    if (rawContent.length < MIN_MESSAGE_LENGTH) {
+      setErrorMessage(
+        `Please enter at least ${MIN_MESSAGE_LENGTH} characters to ask a question.`
+      );
+      return;
+    }
+
+    if (rawContent.length > MAX_MESSAGE_LENGTH) {
+      setErrorMessage(
+        `Message is too long. Maximum allowed length is ${MAX_MESSAGE_LENGTH} characters.`
+      );
+      return;
+    }
+
+    const normalized = rawContent.toLowerCase().replace(/\s+/g, " ");
+    const now = getCurrentTimestampMs();
+    if (
+      lastSentRef.current &&
+      lastSentRef.current.normalized === normalized &&
+      now - lastSentRef.current.at < 15_000
+    ) {
+      setErrorMessage(
+        "You just sent this message. Please wait a moment or ask a different question."
+      );
+      return;
+    }
+
+    lastSentRef.current = { normalized, at: now };
+    setCooldownSeconds(CLIENT_COOLDOWN_SECONDS);
     setErrorMessage(null);
     const userMessage: ChatMessageItem = {
       id: generateMessageId("user"),
@@ -100,9 +149,10 @@ export default function AiChatWidget() {
     if (!textToSend) setInputValue("");
     setIsLoading(true);
 
-    // Prepare payload for backend (filter out initial welcome greeting if it's the canned one)
+    // Prepare payload for backend (filter out initial welcome greeting and cap history)
     const apiPayload = nextMessages
       .filter((m) => m.id !== "welcome-message")
+      .slice(-MAX_PAYLOAD_HISTORY)
       .map((m) => ({
         role: m.role,
         content: m.content,
@@ -112,12 +162,17 @@ export default function AiChatWidget() {
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: apiPayload }),
+        body: JSON.stringify({ messages: apiPayload, honeypot }),
       });
 
       const data = await response.json();
 
       if (!response.ok) {
+        if (response.status === 429 && typeof data.retryAfter === "number") {
+          setCooldownSeconds((prev) =>
+            Math.max(prev, Math.ceil(data.retryAfter))
+          );
+        }
         throw new Error(
           data.error ||
             "Unable to reach the AI Export Desk. Please verify your connection or reach out on WhatsApp."
@@ -380,25 +435,56 @@ export default function AiChatWidget() {
               e.preventDefault();
               handleSendMessage();
             }}
-            className="p-3 bg-white border-t border-slate-200 flex items-center gap-2"
+            className="p-3 bg-white border-t border-slate-200 flex flex-col gap-1.5"
           >
+            {/* Invisible honeypot field to trap automated form-filling bots */}
             <input
-              ref={inputRef}
               type="text"
-              value={inputValue}
-              onChange={(e) => setInputValue(e.target.value)}
-              placeholder="Ask about specs, reefer, or proforma quote..."
-              disabled={isLoading}
-              className="flex-1 text-xs sm:text-sm bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#C22B34]/30 focus:border-[#C22B34] transition-all disabled:opacity-50"
+              name="website"
+              value={honeypot}
+              onChange={(e) => setHoneypot(e.target.value)}
+              tabIndex={-1}
+              autoComplete="off"
+              aria-hidden="true"
+              className="sr-only"
             />
-            <button
-              type="submit"
-              disabled={!inputValue.trim() || isLoading}
-              aria-label="Send Message"
-              className="w-10 h-10 rounded-xl bg-[#C22B34] text-white flex items-center justify-center hover:bg-[#A61E26] disabled:opacity-40 disabled:hover:bg-[#C22B34] transition-all cursor-pointer shadow-sm shrink-0 focus:outline-none"
-            >
-              <Send className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-2">
+              <input
+                ref={inputRef}
+                type="text"
+                value={inputValue}
+                onChange={(e) => setInputValue(e.target.value)}
+                maxLength={MAX_MESSAGE_LENGTH}
+                placeholder={
+                  cooldownSeconds > 0
+                    ? `Please wait ${cooldownSeconds}s before sending...`
+                    : "Ask about specs, reefer, or proforma quote..."
+                }
+                disabled={isLoading || cooldownSeconds > 0}
+                className="flex-1 text-xs sm:text-sm bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#C22B34]/30 focus:border-[#C22B34] transition-all disabled:opacity-50"
+              />
+              <button
+                type="submit"
+                disabled={
+                  inputValue.trim().length < MIN_MESSAGE_LENGTH ||
+                  isLoading ||
+                  cooldownSeconds > 0
+                }
+                aria-label="Send Message"
+                className="w-10 h-10 rounded-xl bg-[#C22B34] text-white flex items-center justify-center hover:bg-[#A61E26] disabled:opacity-40 disabled:hover:bg-[#C22B34] transition-all cursor-pointer shadow-sm shrink-0 focus:outline-none text-xs font-semibold"
+              >
+                {cooldownSeconds > 0 ? (
+                  <span>{cooldownSeconds}s</span>
+                ) : (
+                  <Send className="w-4 h-4" />
+                )}
+              </button>
+            </div>
+            {inputValue.length > 800 && (
+              <div className="text-[10px] text-right text-slate-400 pr-1">
+                {inputValue.length} / {MAX_MESSAGE_LENGTH}
+              </div>
+            )}
           </form>
         </div>
       )}

@@ -1,11 +1,45 @@
 import { SYSTEM_INSTRUCTION } from "../../../lib/companyKnowledge.ts";
-import { getChatProvider, type ChatMessage } from "../../../lib/chatProvider.ts";
+import { getChatProvider } from "../../../lib/chatProvider.ts";
+import {
+  CHAT_LIMITS,
+  getClientIdentifier,
+  validateAndGuardChatRequest,
+} from "../../../lib/chatGuard.ts";
 
 export async function POST(req: Request) {
   try {
+    // Reject oversized payloads before reading/parsing JSON
+    const contentLengthHeader = req.headers.get("content-length");
+    if (contentLengthHeader) {
+      const contentLength = Number(contentLengthHeader);
+      if (!Number.isNaN(contentLength) && contentLength > CHAT_LIMITS.MAX_BODY_BYTES) {
+        return Response.json(
+          { error: "Request payload is too large." },
+          { status: 413 }
+        );
+      }
+    }
+
+    let rawText: string;
+    try {
+      rawText = await req.text();
+    } catch {
+      return Response.json(
+        { error: "Unable to read request body." },
+        { status: 400 }
+      );
+    }
+
+    if (new TextEncoder().encode(rawText).byteLength > CHAT_LIMITS.MAX_BODY_BYTES) {
+      return Response.json(
+        { error: "Request payload is too large." },
+        { status: 413 }
+      );
+    }
+
     let body: unknown;
     try {
-      body = await req.json();
+      body = JSON.parse(rawText);
     } catch {
       return Response.json(
         { error: "Invalid JSON in request body." },
@@ -13,47 +47,27 @@ export async function POST(req: Request) {
       );
     }
 
-    if (!body || typeof body !== "object") {
-      return Response.json(
-        { error: "Invalid request payload. Expected JSON object with 'messages'." },
-        { status: 400 }
-      );
-    }
+    const clientId = getClientIdentifier(req);
+    const guard = validateAndGuardChatRequest(clientId, body);
 
-    const { messages } = body as { messages?: unknown };
-
-    if (!Array.isArray(messages) || messages.length === 0) {
-      return Response.json(
-        { error: "Invalid messages array provided. Must be a non-empty array." },
-        { status: 400 }
-      );
-    }
-
-    // Validate message structure
-    const validMessages: ChatMessage[] = [];
-    for (const msg of messages) {
-      if (
-        !msg ||
-        typeof msg !== "object" ||
-        (msg.role !== "user" && msg.role !== "assistant") ||
-        typeof msg.content !== "string"
-      ) {
-        return Response.json(
-          {
-            error:
-              "Invalid message item. Each message must have role ('user' | 'assistant') and string content.",
-          },
-          { status: 400 }
-        );
+    if (!guard.ok) {
+      const headers = new Headers();
+      if (guard.retryAfterSeconds !== undefined) {
+        headers.set("Retry-After", String(guard.retryAfterSeconds));
       }
-      validMessages.push({
-        role: msg.role,
-        content: msg.content.trim(),
-      });
+      return Response.json(
+        {
+          error: guard.error,
+          ...(guard.retryAfterSeconds !== undefined
+            ? { retryAfter: guard.retryAfterSeconds }
+            : {}),
+        },
+        { status: guard.status, headers }
+      );
     }
 
     const provider = getChatProvider();
-    const reply = await provider.sendMessage(validMessages, SYSTEM_INSTRUCTION);
+    const reply = await provider.sendMessage(guard.messages, SYSTEM_INSTRUCTION);
 
     return Response.json({ reply }, { status: 200 });
   } catch (error: unknown) {
